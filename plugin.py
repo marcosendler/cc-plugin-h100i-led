@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""CoolerControl device service plugin: pump-head LED of a Corsair H100i (CoolIT, 1b1c:0c04).
+
+- Exposes a device "H100i LED" with one lighting channel ("led", static color).
+- Follows the active CoolerControl Mode: each Mode name maps to a color in config.json.
+- A color picked in the UI is applied and saved as the color of the Mode active at that moment.
+
+Protocol (CoolIT / Corsair Link): one 64-byte report = [len, (seq, opcode, register, data...)...].
+LED: LED_SelectCurrent(0x04)=0, LED_Mode(0x06)=0x00 static, LED_CycleColors(0x0B)=0x0C + RGB x4.
+"""
+import json
+import logging
+import os
+import sys
+import threading
+import time
+from concurrent import futures
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "gen"))
+
+import grpc  # noqa: E402
+from coolercontrol.device_service.v1 import (  # noqa: E402
+    device_service_pb2_grpc as svc_grpc,
+    health_pb2,
+    initialize_device_pb2,
+    lighting_pb2,
+    list_devices_pb2,
+    reset_channel_pb2,
+    shutdown_pb2,
+    status_pb2,
+)
+from coolercontrol.models.v1 import (  # noqa: E402
+    channel_info_pb2,
+    device_info_pb2,
+    device_pb2,
+    driver_info_pb2,
+    lighting_modes_pb2,
+)
+
+NAME = "h100i_led"
+VERSION = "0.3.1"
+DEVICE_ID = "h100i-led"
+CHANNEL_ID = "led"
+LIGHTING_MODE = "static"
+VID, PID = 0x1B1C, 0x0C04
+ADDRESS = os.environ.get("CC_PLUGIN_ADDRESS", "/run/coolercontrol-plugin-h100i_led.sock")
+CONFIG_PATH = os.environ.get("CC_PLUGIN_CONFIG", os.path.join(HERE, "config.json"))
+MODES_PATH = os.environ.get("CC_MODES_PATH", "/etc/coolercontrol/modes.json")
+MODE_POLL_S = 2.0
+VERIFY_EVERY_S = 30.0
+# The daemon replays its saved lighting setting when it (re)connects; ignore those replays
+# for the active-mode color mapping during this window.
+REPLAY_WINDOW_S = 90.0
+
+# Offered in the UI through the lighting "speed" selector (slow -> fast = dim -> bright).
+BRIGHTNESS_STEPS = [10, 25, 50, 75, 100]
+
+REPORT_LEN = 64
+OP_WRITE_ONE, OP_READ_THREE, OP_WRITE_THREE = 0x06, 0x0B, 0x0A
+REG_LED_SELECT, REG_LED_MODE, REG_LED_CURRENT, REG_LED_CYCLE = 0x04, 0x06, 0x07, 0x0B
+
+log = logging.getLogger(NAME)
+START = time.monotonic()
+
+
+def hex_color(rgb):
+    return "#%02x%02x%02x" % tuple(rgb)
+
+
+def parse_color(value):
+    if isinstance(value, str):
+        v = value.lstrip("#")
+        return [int(v[i:i + 2], 16) for i in (0, 2, 4)]
+    return [max(0, min(255, int(c))) for c in value][:3]
+
+
+class Config:
+    DEFAULT = {
+        "mode_colors": {"Silencioso": "#00ff00", "Full Speed": "#ff0000", "CPU": "#0000ff"},
+        "default_color": "#ffffff",
+        "last_ui_color": None,
+        "brightness": 100,
+        # Modes whose LED color follows the CPU temperature instead of a fixed color.
+        # levels: ascending; a level applies from its "from_c" upward. hysteresis_c avoids flicker.
+        "temp_modes": {
+            "CPU": {
+                "sensor": "cpu",
+                "hysteresis_c": 3.0,
+                "levels": [
+                    {"from_c": 0, "color": "#0000ff"},
+                    {"from_c": 55, "color": "#ffff00"},
+                    {"from_c": 75, "color": "#ff0000"},
+                ],
+            }
+        },
+    }
+
+    def __init__(self, path):
+        self.path = path
+        self.data = json.loads(json.dumps(self.DEFAULT))
+        try:
+            with open(path) as f:
+                self.data.update(json.load(f))
+        except FileNotFoundError:
+            self.save()
+        except Exception as e:  # keep running with defaults
+            log.error("could not read %s: %s", path, e)
+
+    def save(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, self.path)
+
+    def color_for_mode(self, mode_name):
+        c = self.data["mode_colors"].get(mode_name) if mode_name else None
+        return parse_color(c if c else self.data["default_color"])
+
+
+def find_cpu_temp_file():
+    """Package temperature of the CPU (coretemp temp1, or k10temp Tctl)."""
+    base = "/sys/class/hwmon"
+    for h in sorted(os.listdir(base)):
+        try:
+            with open(os.path.join(base, h, "name")) as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        if name in ("coretemp", "k10temp", "zenpower"):
+            p = os.path.join(base, h, "temp1_input")
+            if os.path.exists(p):
+                return p
+    return None
+
+
+class TempColor:
+    def __init__(self):
+        self.path = None
+        self.level = None  # index of current level
+
+    def read_c(self):
+        if self.path is None or not os.path.exists(self.path):
+            self.path = find_cpu_temp_file()
+            if self.path is None:
+                raise RuntimeError("CPU temperature sensor not found")
+        with open(self.path) as f:
+            return int(f.read().strip()) / 1000.0
+
+    def color(self, spec):
+        levels = sorted(spec["levels"], key=lambda l: l["from_c"])
+        hyst = float(spec.get("hysteresis_c", 3.0))
+        t = self.read_c()
+        target = 0
+        for i, l in enumerate(levels):
+            if t >= l["from_c"]:
+                target = i
+        cur = self.level
+        if cur is not None and cur < len(levels) and target < cur:
+            # only step down once clearly below the current level's threshold
+            if t > levels[cur]["from_c"] - hyst:
+                target = cur
+        self.level = target
+        return parse_color(levels[target]["color"]), t
+
+    def reset(self):
+        self.level = None
+
+
+class Led:
+    """Talks to the cooler through liquidctl's HID handle; tolerates the daemon using it too."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.dev = None
+        self.seq = 0x40
+
+    def _next_seq(self):
+        # 0x40-0x7F: disjoint from liquidctl's 1-31 so stray replies are recognisable.
+        self.seq = 0x40 + ((self.seq - 0x40 + 1) % 0x40)
+        return self.seq
+
+    def _open(self):
+        if self.dev is not None:
+            return self.dev
+        from liquidctl import find_liquidctl_devices
+
+        for d in find_liquidctl_devices(vendor=VID, product=PID):
+            d.connect()
+            self.dev = d
+            log.info("connected to %s at %s", d.description, d.address)
+            return d
+        raise RuntimeError("cooler 1b1c:0c04 not found")
+
+    def _close(self):
+        try:
+            if self.dev is not None:
+                self.dev.disconnect()
+        except Exception:
+            pass
+        self.dev = None
+
+    def _transact(self, commands):
+        """commands: list of (opcode, register, data bytes). Returns the matching reply."""
+        dev = self._open()
+        buf = bytearray(REPORT_LEN)
+        i = 1
+        first_seq = None
+        for opcode, reg, data in commands:
+            s = self._next_seq()
+            first_seq = first_seq if first_seq is not None else s
+            pkt = bytes([s, opcode, reg]) + bytes(data)
+            buf[i:i + len(pkt)] = pkt
+            i += len(pkt)
+        buf[0] = i - 1
+        hd = dev.device
+        hd.clear_enqueued_reports()
+        hd.write(buf)
+        for _ in range(8):
+            r = bytes(hd.read(REPORT_LEN))
+            if r and r[0] == first_seq:
+                return r
+        raise RuntimeError("no matching reply from cooler")
+
+    def _with_retry(self, commands):
+        with self.lock:
+            last = None
+            for attempt in range(3):
+                try:
+                    return self._transact(commands)
+                except Exception as e:
+                    last = e
+                    log.warning("cooler transaction failed (attempt %d): %s", attempt + 1, e)
+                    self._close()
+                    time.sleep(0.3)
+            raise last
+
+    def set_static(self, rgb):
+        r, g, b = rgb
+        self._with_retry([
+            (OP_WRITE_ONE, REG_LED_SELECT, [0]),
+            (OP_WRITE_ONE, REG_LED_MODE, [0x00]),
+            (OP_WRITE_THREE, REG_LED_CYCLE, [0x0C] + [r, g, b] * 4),
+        ])
+        log.info("LED set to %s", hex_color(rgb))
+
+    def read_current(self):
+        r = self._with_retry([(OP_READ_THREE, REG_LED_CURRENT, [])])
+        # reply: [seq, opcode, 0x00, R, G, B, ...]
+        return list(r[3:6])
+
+
+class Controller:
+    def __init__(self):
+        self.cfg = Config(CONFIG_PATH)
+        self.led = Led()
+        self.state_lock = threading.Lock()
+        self.active_mode = None  # (uid, name)
+        self.target = None
+        self.temp = TempColor()
+
+    def temp_spec(self, mode):
+        name = mode[1] if mode else None
+        return self.cfg.data.get("temp_modes", {}).get(name) if name else None
+
+    def update_temp_color(self, spec, force=False):
+        prev = self.temp.level
+        rgb, t = self.temp.color(spec)
+        if force or self.temp.level != prev:
+            self.apply(rgb, "CPU %.0f°C" % t)
+
+    def read_active_mode(self):
+        try:
+            with open(MODES_PATH) as f:
+                m = json.load(f)
+        except Exception as e:
+            log.debug("modes.json unreadable: %s", e)
+            return None
+        uid = m.get("current_active_mode")
+        if not uid:
+            return None
+        for mode in m.get("modes", []):
+            if mode.get("uid") == uid:
+                return (uid, mode.get("name"))
+        return (uid, None)
+
+    def brightness(self):
+        try:
+            return max(0, min(100, int(self.cfg.data.get("brightness", 100))))
+        except (TypeError, ValueError):
+            return 100
+
+    def effective_mode(self):
+        """Active mode; CoolerControl clears it whenever any device setting is changed by hand
+        (including this LED), so a cleared mode keeps the last known one."""
+        mode = self.read_active_mode()
+        if mode is None and self.active_mode is not None:
+            return self.active_mode
+        if mode is None and self.cfg.data.get("last_mode"):
+            return tuple(self.cfg.data["last_mode"])
+        return mode
+
+    def apply(self, rgb, why):
+        b = self.brightness()
+        out = [round(c * b / 100) for c in rgb]
+        with self.state_lock:
+            self.target = out
+        log.info("applying %s at %d%% -> %s (%s)", hex_color(rgb), b, hex_color(out), why)
+        self.led.set_static(out)
+
+    def set_brightness(self, pct):
+        pct = max(0, min(100, int(pct)))
+        if pct != self.brightness():
+            self.cfg.data["brightness"] = pct
+            self.cfg.save()
+            log.info("brightness set to %d%%", pct)
+
+    def on_mode_change(self, mode):
+        self.active_mode = mode
+        name = mode[1] if mode else None
+        if mode and list(mode) != self.cfg.data.get("last_mode"):
+            self.cfg.data["last_mode"] = list(mode)
+            self.cfg.save()
+        self.temp.reset()
+        spec = self.temp_spec(mode)
+        if spec:
+            log.info("mode '%s' follows CPU temperature", name)
+            self.update_temp_color(spec, force=True)
+        elif name and name in self.cfg.data["mode_colors"]:
+            self.apply(self.cfg.color_for_mode(name), f"mode '{name}'")
+        elif self.target is None:
+            self.apply(self.cfg.color_for_mode(None), "default")
+        else:
+            log.info("mode '%s' has no color; keeping current", name)
+
+    def on_ui_color(self, rgb):
+        replay = (time.monotonic() - START) < REPLAY_WINDOW_S or (
+            self.cfg.data.get("last_ui_color") == hex_color(rgb)
+        )
+        self.cfg.data["last_ui_color"] = hex_color(rgb)
+        mode = self.effective_mode()
+        name = mode[1] if mode else None
+        spec = self.temp_spec(mode)
+        if spec:
+            # temperature-driven mode: show the picked color only until the next temperature step
+            self.cfg.save()
+            if replay:
+                self.temp.reset()
+                self.update_temp_color(spec, force=True)
+            else:
+                self.apply(rgb, f"UI (temporary; mode '{name}' follows CPU temperature)")
+            return
+        if replay and name and name in self.cfg.data["mode_colors"]:
+            # daemon restoring an old setting: the active mode's color wins
+            self.cfg.save()
+            self.apply(self.cfg.color_for_mode(name), f"mode '{name}' (ignored replayed UI color)")
+            return
+        if name:
+            self.cfg.data["mode_colors"][name] = hex_color(rgb)
+        else:
+            self.cfg.data["default_color"] = hex_color(rgb)
+        self.cfg.save()
+        self.apply(rgb, f"UI, saved for mode '{name}'" if name else "UI, saved as default")
+
+    def watch(self):
+        last_verify = time.monotonic()
+        while True:
+            try:
+                mode = self.effective_mode()
+                if mode != self.active_mode or self.target is None:
+                    self.on_mode_change(mode)
+                elif self.temp_spec(mode):
+                    self.update_temp_color(self.temp_spec(mode))
+                if self.target is not None and time.monotonic() - last_verify > VERIFY_EVERY_S:
+                    last_verify = time.monotonic()
+                    cur = self.led.read_current()
+                    if cur != self.target:
+                        log.info("LED is %s, expected %s; re-applying", hex_color(cur), hex_color(self.target))
+                        self.led.set_static(self.target)
+            except Exception as e:
+                log.error("watch loop: %s", e)
+            time.sleep(MODE_POLL_S)
+
+
+class Service(svc_grpc.DeviceServiceServicer):
+    def __init__(self, ctl):
+        self.ctl = ctl
+
+    def Health(self, request, context):
+        return health_pb2.HealthResponse(
+            name=NAME, version=VERSION, status=health_pb2.HealthResponse.STATUS_OK,
+            uptime_seconds=int(time.monotonic() - START),
+        )
+
+    def ListDevices(self, request, context):
+        modes = lighting_modes_pb2.LightingModes(lighting_mode=[
+            lighting_modes_pb2.LightingModes.LightingMode(
+                name=LIGHTING_MODE, frontend_name="Cor fixa", min_colors=1, max_colors=1,
+                speed_enabled=True, backward_enabled=False,
+            )
+        ])
+        info = device_info_pb2.DeviceInfo(
+            channels={CHANNEL_ID: channel_info_pb2.ChannelInfo(label="LED do bloco", lighting_modes=modes)},
+            lighting_speeds=[f"{b}%" for b in BRIGHTNESS_STEPS],
+            model="Corsair H100i (CoolIT) pump LED",
+            driver_info=driver_info_pb2.DriverInfo(name=NAME, version=VERSION, locations=["1b1c:0c04"]),
+        )
+        dev = device_pb2.Device(id=DEVICE_ID, name="H100i LED", uid_info="1b1c:0c04-led", info=info)
+        return list_devices_pb2.ListDevicesResponse(devices=[dev])
+
+    def InitializeDevice(self, request, context):
+        return initialize_device_pb2.InitializeDeviceResponse()
+
+    def Shutdown(self, request, context):
+        return shutdown_pb2.ShutdownResponse()
+
+    def Status(self, request, context):
+        return status_pb2.StatusResponse(status=[])
+
+    def ResetChannel(self, request, context):
+        # "reset" = go back to the active mode's color
+        try:
+            self.ctl.on_mode_change(self.ctl.effective_mode())
+        except Exception as e:
+            context.abort(grpc.StatusCode.UNAVAILABLE, str(e))
+        return reset_channel_pb2.ResetChannelResponse()
+
+    def Lighting(self, request, context):
+        if request.device_id != DEVICE_ID or request.channel_id != CHANNEL_ID:
+            context.abort(grpc.StatusCode.NOT_FOUND, "unknown device/channel")
+        s = request.setting
+        if s.mode != LIGHTING_MODE or len(s.colors) < 1:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "only mode 'static' with 1 color")
+        c = s.colors[0]
+        try:
+            if s.HasField("speed") and s.speed:
+                self.ctl.set_brightness(s.speed.strip().rstrip("%"))
+            self.ctl.on_ui_color(parse_color([c.r, c.g, c.b]))
+        except Exception as e:
+            context.abort(grpc.StatusCode.UNAVAILABLE, str(e))
+        return lighting_pb2.LightingResponse()
+
+
+def main():
+    level = os.environ.get("CC_LOG", "INFO").upper()
+    if "--debug" in sys.argv:
+        level = "DEBUG"
+    logging.basicConfig(level=getattr(logging, level, logging.INFO), format="%(levelname)s %(message)s")
+    ctl = Controller()
+    threading.Thread(target=ctl.watch, daemon=True, name="watch").start()
+
+    if ADDRESS.startswith("/"):
+        try:
+            os.unlink(ADDRESS)
+        except FileNotFoundError:
+            pass
+        bind = "unix:" + ADDRESS
+    else:
+        bind = ADDRESS
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+    svc_grpc.add_DeviceServiceServicer_to_server(Service(ctl), server)
+    server.add_insecure_port(bind)
+    server.start()
+    log.info("%s %s listening on %s", NAME, VERSION, bind)
+    server.wait_for_termination()
+
+
+if __name__ == "__main__":
+    main()
