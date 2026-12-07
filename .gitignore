@@ -1,0 +1,9 @@
+# Python
+__pycache__/
+*.pyc
+
+# runtime files (exist only in the install dir, but keep them out if copied here)
+config.json
+config.json.tmp
+venv/
+*.sock
