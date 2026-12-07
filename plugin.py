@@ -13,6 +13,7 @@ Protocol (CoolIT / Corsair Link): one 64-byte report = [len, (seq, opcode, regis
 LED: LED_SelectCurrent(0x04)=0, LED_Mode(0x06)=0x00 static, LED_CycleColors(0x0B)=0x0C + RGB x4.
 """
 import json
+import signal
 import logging
 import os
 import sys
@@ -51,7 +52,7 @@ from coolercontrol.models.v1 import (  # noqa: E402
 )
 
 NAME = "h100i_led"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 DEVICE_ID = "h100i-led"
 CHANNEL_ID = "led"
 LIGHTING_MODE = "static"
@@ -75,6 +76,7 @@ REG_FAN_SELECT, REG_FAN_MODE, REG_FAN_PWM, REG_FAN_RPM = 0x10, 0x12, 0x13, 0x16
 REG_FAN_MAX_RPM, REG_FAN_RPM_TABLE, REG_FAN_TEMP_TABLE = 0x17, 0x19, 0x1A
 HW_PROFILE_POINTS = 5        # the cooler stores exactly 5 (temp, rpm) points
 HW_CRITICAL_TEMP = 60        # failsafe point (60 °C, 100%) as in liquidctl
+WATCHDOG_S = 10.0            # no word from CoolerControl for this long -> safety curve
 FAN_MODE_FIXED_DUTY, FAN_MODE_INTERNAL_CURVE = 0x02, 0x0E
 REG_TEMP_READ = 0x0E
 # Fan indices of the H100i (device id 0x3C): 0-3 fan headers, 4 the pump.
@@ -108,6 +110,9 @@ class Config:
         "mode_colors": {"Silencioso": "#00ff00", "Full Speed": "#ff0000", "CPU": "#0000ff"},
         "default_color": "#ffffff",
         "brightness": 100,
+        # Stored in the cooler for fans on a fixed duty when CoolerControl stops or hangs
+        # (liquid temperature, duty %). Fans already on a hardware curve keep their own.
+        "fallback_curve": [[25, 30], [30, 40], [35, 60], [40, 85], [45, 100]],
         # Modes whose LED color follows the CPU temperature instead of a fixed color.
         # levels: ascending; a level applies from its "from_c" upward. hysteresis_c avoids flicker.
         "temp_modes": {
@@ -372,6 +377,8 @@ class Controller:
         self.temp = TempColor()
         self.duties = {}  # channel -> last duty % requested by CoolerControl
         self.curves = {}  # channel -> 5 (temp, duty) points stored in the cooler
+        self.last_contact = time.monotonic()
+        self.fallback_active = False
         self.fan_lock = threading.Lock()
         self.last_status = (None, {})
 
@@ -396,6 +403,26 @@ class Controller:
             self.duties.pop(channel, None)
         log.info("%s: curve stored in the cooler %s (max %d rpm)", channel, pts, max_rpm)
 
+    def touch(self):
+        """Called on every request from CoolerControl."""
+        self.last_contact = time.monotonic()
+        if self.fallback_active:
+            with self.fan_lock:
+                for ch, duty in self.duties.items():
+                    self.led.set_fan_duty(FAN_CHANNELS[ch][0], duty)
+                self.fallback_active = False
+            log.warning("CoolerControl is back; fixed duties restored")
+
+    def enter_fallback(self, why):
+        with self.fan_lock:
+            if self.fallback_active or not self.duties:
+                return
+            pts = hw_points(self.cfg.data.get("fallback_curve") or Config.DEFAULT["fallback_curve"])
+            for ch in self.duties:
+                self.led.set_fan_curve(FAN_CHANNELS[ch][0], pts)
+            self.fallback_active = True
+        log.warning("%s: safety curve %s stored for %s", why, pts, ", ".join(self.duties))
+
     def reset_fan(self, channel):
         with self.fan_lock:
             self.led.set_fan_internal(FAN_CHANNELS[channel][0])
@@ -404,6 +431,8 @@ class Controller:
         log.info("%s back to the cooler's internal curve", channel)
 
     def verify_fans(self):
+        if self.fallback_active:
+            return
         with self.fan_lock:
             managed = list(self.duties) + list(self.curves)
             if not managed:
@@ -566,6 +595,8 @@ class Controller:
                     self.on_mode_change(mode)
                 elif self.temp_spec(mode):
                     self.update_temp_color(self.temp_spec(mode))
+                if time.monotonic() - self.last_contact > WATCHDOG_S:
+                    self.enter_fallback("no contact from CoolerControl for %ds" % WATCHDOG_S)
                 if time.monotonic() - last_verify > VERIFY_EVERY_S:
                     last_verify = time.monotonic()
                     self.verify_fans()
@@ -584,12 +615,14 @@ class Service(svc_grpc.DeviceServiceServicer):
         self.ctl = ctl
 
     def Health(self, request, context):
+        self.ctl.touch()
         return health_pb2.HealthResponse(
             name=NAME, version=VERSION, status=health_pb2.HealthResponse.STATUS_OK,
             uptime_seconds=int(time.monotonic() - START),
         )
 
     def ListDevices(self, request, context):
+        self.ctl.touch()
         modes = lighting_modes_pb2.LightingModes(lighting_mode=[
             lighting_modes_pb2.LightingModes.LightingMode(
                 name=LIGHTING_MODE, frontend_name="Cor fixa", min_colors=1, max_colors=1,
@@ -617,12 +650,18 @@ class Service(svc_grpc.DeviceServiceServicer):
         return list_devices_pb2.ListDevicesResponse(devices=[dev])
 
     def InitializeDevice(self, request, context):
+        self.ctl.touch()
         return initialize_device_pb2.InitializeDeviceResponse()
 
     def Shutdown(self, request, context):
+        try:
+            self.ctl.enter_fallback("CoolerControl shutting down")
+        except Exception as e:
+            log.error("fallback on shutdown failed: %s", e)
         return shutdown_pb2.ShutdownResponse()
 
     def Status(self, request, context):
+        self.ctl.touch()
         temp, rpms = self.ctl.status()
         out = []
         if temp is not None:
@@ -641,6 +680,7 @@ class Service(svc_grpc.DeviceServiceServicer):
         return enable_manual_fan_control_pb2.EnableManualFanControlResponse()
 
     def FixedDuty(self, request, context):
+        self.ctl.touch()
         if request.device_id != DEVICE_ID or request.channel_id not in FAN_CHANNELS:
             context.abort(grpc.StatusCode.NOT_FOUND, "unknown device/channel")
         try:
@@ -650,6 +690,7 @@ class Service(svc_grpc.DeviceServiceServicer):
         return fixed_duty_pb2.FixedDutyResponse()
 
     def SpeedProfile(self, request, context):
+        self.ctl.touch()
         if request.device_id != DEVICE_ID or request.channel_id not in FAN_CHANNELS:
             context.abort(grpc.StatusCode.NOT_FOUND, "unknown device/channel")
         if request.HasField("temp_source_id") and request.temp_source_id not in ("", LIQUID_TEMP):
@@ -661,6 +702,7 @@ class Service(svc_grpc.DeviceServiceServicer):
         return speed_profile_pb2.SpeedProfileResponse()
 
     def ResetChannel(self, request, context):
+        self.ctl.touch()
         try:
             if request.channel_id in FAN_CHANNELS:
                 self.ctl.reset_fan(request.channel_id)
@@ -672,6 +714,7 @@ class Service(svc_grpc.DeviceServiceServicer):
         return reset_channel_pb2.ResetChannelResponse()
 
     def Lighting(self, request, context):
+        self.ctl.touch()
         if request.device_id != DEVICE_ID or request.channel_id != CHANNEL_ID:
             context.abort(grpc.StatusCode.NOT_FOUND, "unknown device/channel")
         s = request.setting
@@ -709,6 +752,17 @@ def main():
     server.add_insecure_port(bind)
     server.start()
     log.info("%s %s listening on %s", NAME, VERSION, bind)
+
+    def on_term(signum, frame):
+        try:
+            ctl.enter_fallback("plugin stopping")
+        except Exception as e:
+            log.error("fallback on exit failed: %s", e)
+        server.stop(1)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
     server.wait_for_termination()
 
 

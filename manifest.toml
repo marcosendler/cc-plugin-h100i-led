@@ -1,6 +1,6 @@
 id = "h100i_led"
 type = "device"
-version = "1.1.0"
+version = "1.2.0"
 description = "Driver completo do Corsair H100i (CoolIT 1b1c:0c04): 4 fans, bomba, temperatura do líquido e LED."
 address = "/run/coolercontrol-plugin-h100i_led.sock"
 executable = "run.sh"

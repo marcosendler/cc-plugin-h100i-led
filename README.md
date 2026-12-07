@@ -16,6 +16,7 @@ O `liquidctl` identifica qualquer cooler `1b1c:0c04` como H110i GT, com 2 fans e
 - **Cor e brilho por Mode:** a configuração do LED fica gravada nos Modes do CoolerControl e é aplicada quando o modo é ativado.
 - **Cores por temperatura da CPU:** modos listados em `temp_modes` no `config.json` mudam de cor conforme a temperatura do processador, com histerese para evitar troca constante. O padrão é o modo `CPU`: azul abaixo de 55 °C, amarelo até 75 °C e vermelho acima disso.
 - **Reaplicação automática:** a cada 30 s o plugin lê a cor do LED e reaplica se ela tiver mudado, por exemplo depois de o PC voltar da suspensão.
+- **Proteção:** se o CoolerControl parar, for reiniciado ou ficar 10 s sem responder (travado), as fans que estavam em porcentagem fixa (perfis por CPU ou GPU) recebem uma **curva de segurança** gravada no cooler, pela temperatura do líquido. O padrão é 25 °C → 30%, 30 °C → 40%, 35 °C → 60%, 40 °C → 85%, 45 °C → 100%, e pode ser alterado em `fallback_curve`. Quando o CoolerControl volta, ele retoma o controle.
 - A cada 30 s o plugin também confere se as fans continuam em modo de porcentagem fixa e reaplica se o cooler tiver reiniciado.
 
 ## Requisitos
@@ -48,6 +49,7 @@ O `install.sh` copia o plugin para `/var/lib/coolercontrol/plugins/h100i_led/`, 
 | `temp_modes` | Modos cuja cor segue a temperatura da CPU. Cada um tem `levels` (`from_c` e `color`) e `hysteresis_c`. |
 | `mode_colors` | Cor reserva para modos salvos sem o LED. |
 | `brightness` | Último brilho aplicado (0–100). |
+| `fallback_curve` | Curva de segurança (pontos `[temperatura do líquido, %]`, até 5). |
 
 Depois de editar o arquivo: `sudo systemctl restart cc-plugin-h100i_led`.
 
