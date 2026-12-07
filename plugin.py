@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Marcos Endler <marcos@endler.com.br> - https://endler.com.br
 """CoolerControl device service plugin: pump-head LED of a Corsair H100i (CoolIT, 1b1c:0c04).
 
 - Exposes a device "H100i LED" with one lighting channel ("led", static color).

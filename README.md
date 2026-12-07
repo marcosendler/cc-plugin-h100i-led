@@ -1,0 +1,79 @@
+# cc-plugin-h100i-led
+
+Plugin de dispositivo para o [CoolerControl](https://gitlab.com/coolercontrol/coolercontrol) (5.x) que controla o **LED do bloco da bomba** do **Corsair H100i** de primeira geração (fabricado pela CoolIT, USB `1b1c:0c04`).
+
+O `liquidctl` e o CoolerControl controlam as fans e a bomba desse cooler, mas não o LED. Este plugin acrescenta essa parte.
+
+## Recursos
+
+- Novo dispositivo **H100i LED** no CoolerControl, com um canal de iluminação ("LED do bloco") no modo **Cor fixa**.
+- **Brilho** de 10% a 100%. Aparece no seletor de "velocidade" da interface, porque é o único campo extra que a API de plugins oferece. O controlador não tem registrador de brilho, então o plugin escurece a cor antes de enviar.
+- **Cor e brilho por Mode:** a configuração do LED fica gravada nos Modes do CoolerControl e é aplicada quando o modo é ativado.
+- **Cores por temperatura da CPU:** modos listados em `temp_modes` no `config.json` mudam de cor conforme a temperatura do processador, com histerese para evitar troca constante. O padrão é o modo `CPU`: azul abaixo de 55 °C, amarelo até 75 °C e vermelho acima disso.
+- **Reaplicação automática:** a cada 30 s o plugin lê a cor do LED e reaplica se ela tiver mudado, por exemplo depois de o PC voltar da suspensão.
+- Funciona ao lado do driver `liquidctl` do CoolerControl, usando o mesmo dispositivo HID. Os números de sequência do plugin são diferentes dos do `liquidctl`, para que respostas trocadas sejam detectadas e a operação repetida.
+
+## Requisitos
+
+- Linux com CoolerControl 5.x e a integração com `liquidctl` ativa.
+- Python 3.11 ou mais recente, com `python3-venv`.
+- Pacote `liquidctl` do sistema (o plugin usa o acesso HID dele).
+
+## Instalação
+
+```sh
+git clone https://github.com/marcosendler/cc-plugin-h100i-led.git
+cd cc-plugin-h100i-led
+sudo sh install.sh
+```
+
+O `install.sh` copia o plugin para `/var/lib/coolercontrol/plugins/h100i_led/`, cria um `venv` com `grpcio` e `protobuf` (com acesso aos pacotes do sistema) e reinicia o `coolercontrold`. O plugin roda como serviço `cc-plugin-h100i_led`, com privilégios de root para acessar o dispositivo USB.
+
+## Uso
+
+1. Em **Devices → H100i LED → LED do bloco**, escolha a cor e o brilho.
+2. Para gravar no modo: ative o modo, ajuste o LED e use **salvar configurações atuais no modo**. Modos novos já gravam o LED.
+
+### Configuração (`/var/lib/coolercontrol/plugins/h100i_led/config.json`)
+
+| Chave | Descrição |
+|---|---|
+| `temp_modes` | Modos cuja cor segue a temperatura da CPU. Cada um tem `levels` (`from_c` e `color`) e `hysteresis_c`. |
+| `mode_colors` | Cor reserva para modos salvos sem o LED. |
+| `brightness` | Último brilho aplicado (0–100). |
+
+Depois de editar o arquivo: `sudo systemctl restart cc-plugin-h100i_led`.
+
+Logs: `journalctl -u cc-plugin-h100i_led`.
+
+## Detalhes técnicos
+
+- O protocolo é o CoolIT / Corsair Link: relatórios HID de 64 bytes no formato `[tamanho, (seq, opcode, registrador, dados…)…]`.
+- Cor fixa: `LED_SelectCurrent (0x04) = 0`, `LED_Mode (0x06) = 0x00` e `LED_CycleColors (0x0B) = 0x0C + RGB×4`. Leitura da cor atual em `0x07`.
+- A interface com o CoolerControl usa gRPC sobre o socket Unix `/run/coolercontrol-plugin-h100i_led.sock`. O código em `gen/` é gerado a partir dos `.proto` oficiais em `proto/`.
+
+Para regenerar o `gen/`:
+
+```sh
+python -m grpc_tools.protoc -Iproto --python_out=gen --grpc_python_out=gen $(cd proto && find . -name '*.proto')
+```
+
+## Licença
+
+Copyright © 2026 Marcos Endler.
+
+Este programa é software livre: você pode redistribuí-lo e/ou modificá-lo sob os termos da **GNU General Public License**, versão 3 ou (a seu critério) qualquer versão posterior, publicada pela Free Software Foundation. Veja o arquivo [LICENSE](LICENSE).
+
+Os arquivos em `proto/` vêm do projeto [cc-plugins](https://gitlab.com/coolercontrol/cc-plugins) do CoolerControl, e o código em `gen/` é gerado a partir deles.
+
+## Créditos
+
+**Autor:** Marcos Endler. E-mail: marcos@endler.com.br. Site: [endler.com.br](https://endler.com.br).
+
+Referências:
+
+- [OpenCorsairLink](https://github.com/audiohacked/OpenCorsairLink) (GPL-2.0-or-later): documentação do protocolo de LED da CoolIT.
+- [liquidctl](https://github.com/liquidctl/liquidctl): driver `coolit` e acesso HID.
+- [CoolerControl](https://gitlab.com/coolercontrol/coolercontrol) e [cc-plugins](https://gitlab.com/coolercontrol/cc-plugins): API de plugins e arquivos `.proto`.
+
+Este projeto não tem relação com a Corsair nem é endossado por ela. Use por sua conta e risco.
