@@ -2,8 +2,10 @@
 """CoolerControl device service plugin: pump-head LED of a Corsair H100i (CoolIT, 1b1c:0c04).
 
 - Exposes a device "H100i LED" with one lighting channel ("led", static color).
-- Follows the active CoolerControl Mode: each Mode name maps to a color in config.json.
-- A color picked in the UI is applied and saved as the color of the Mode active at that moment.
+- Follows the active CoolerControl Mode: the LED color/brightness stored in the Mode is applied
+  (config.json "mode_colors" is only a fallback for Modes saved without the LED).
+- Modes listed in config.json "temp_modes" pick their color from the CPU temperature.
+- Brightness is offered in the UI as the lighting "speed" (10%..100%).
 
 Protocol (CoolIT / Corsair Link): one 64-byte report = [len, (seq, opcode, register, data...)...].
 LED: LED_SelectCurrent(0x04)=0, LED_Mode(0x06)=0x00 static, LED_CycleColors(0x0B)=0x0C + RGB x4.
@@ -13,6 +15,7 @@ import logging
 import os
 import sys
 import threading
+import tomllib
 import time
 from concurrent import futures
 
@@ -39,7 +42,7 @@ from coolercontrol.models.v1 import (  # noqa: E402
 )
 
 NAME = "h100i_led"
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 DEVICE_ID = "h100i-led"
 CHANNEL_ID = "led"
 LIGHTING_MODE = "static"
@@ -47,11 +50,10 @@ VID, PID = 0x1B1C, 0x0C04
 ADDRESS = os.environ.get("CC_PLUGIN_ADDRESS", "/run/coolercontrol-plugin-h100i_led.sock")
 CONFIG_PATH = os.environ.get("CC_PLUGIN_CONFIG", os.path.join(HERE, "config.json"))
 MODES_PATH = os.environ.get("CC_MODES_PATH", "/etc/coolercontrol/modes.json")
+DAEMON_CONFIG_PATH = os.environ.get("CC_DAEMON_CONFIG", "/etc/coolercontrol/config.toml")
+DEVICE_NAME = "H100i LED"
 MODE_POLL_S = 2.0
 VERIFY_EVERY_S = 30.0
-# The daemon replays its saved lighting setting when it (re)connects; ignore those replays
-# for the active-mode color mapping during this window.
-REPLAY_WINDOW_S = 90.0
 
 # Offered in the UI through the lighting "speed" selector (slow -> fast = dim -> bright).
 BRIGHTNESS_STEPS = [10, 25, 50, 75, 100]
@@ -79,7 +81,6 @@ class Config:
     DEFAULT = {
         "mode_colors": {"Silencioso": "#00ff00", "Full Speed": "#ff0000", "CPU": "#0000ff"},
         "default_color": "#ffffff",
-        "last_ui_color": None,
         "brightness": 100,
         # Modes whose LED color follows the CPU temperature instead of a fixed color.
         # levels: ascending; a level applies from its "from_c" upward. hysteresis_c avoids flicker.
@@ -270,13 +271,16 @@ class Controller:
         if force or self.temp.level != prev:
             self.apply(rgb, "CPU %.0f°C" % t)
 
-    def read_active_mode(self):
+    def read_modes(self):
         try:
             with open(MODES_PATH) as f:
-                m = json.load(f)
+                return json.load(f)
         except Exception as e:
             log.debug("modes.json unreadable: %s", e)
-            return None
+            return {}
+
+    def read_active_mode(self):
+        m = self.read_modes()
         uid = m.get("current_active_mode")
         if not uid:
             return None
@@ -284,6 +288,39 @@ class Controller:
             if mode.get("uid") == uid:
                 return (uid, mode.get("name"))
         return (uid, None)
+
+    def led_device_uid(self):
+        """CoolerControl's uid for this plugin's device (from the daemon's device name list)."""
+        if getattr(self, "_led_uid", None):
+            return self._led_uid
+        try:
+            with open(DAEMON_CONFIG_PATH, "rb") as f:
+                devices = tomllib.load(f).get("devices", {})
+            for uid, name in devices.items():
+                if name == DEVICE_NAME:
+                    self._led_uid = uid
+                    return uid
+        except Exception as e:
+            log.debug("daemon config unreadable: %s", e)
+        return None
+
+    def mode_led_setting(self, mode_uid):
+        """(rgb, brightness or None) stored in a CoolerControl Mode for this LED, or None."""
+        led_uid = self.led_device_uid()
+        for mode in self.read_modes().get("modes", []):
+            if mode.get("uid") != mode_uid:
+                continue
+            for dev_uid, channels in (mode.get("all_device_settings") or {}).items():
+                ch = channels.get(CHANNEL_ID) if isinstance(channels, dict) else None
+                light = (ch or {}).get("lighting")
+                if not light or light.get("mode") != LIGHTING_MODE or not light.get("colors"):
+                    continue
+                if led_uid and dev_uid != led_uid:
+                    continue
+                speed = light.get("speed")
+                bright = int(str(speed).rstrip("%")) if speed else None
+                return parse_color(light["colors"][0]), bright
+        return None
 
     def brightness(self):
         try:
@@ -306,6 +343,7 @@ class Controller:
         out = [round(c * b / 100) for c in rgb]
         with self.state_lock:
             self.target = out
+            self.base = list(rgb)
         log.info("applying %s at %d%% -> %s (%s)", hex_color(rgb), b, hex_color(out), why)
         self.led.set_static(out)
 
@@ -315,6 +353,8 @@ class Controller:
             self.cfg.data["brightness"] = pct
             self.cfg.save()
             log.info("brightness set to %d%%", pct)
+            return True
+        return False
 
     def on_mode_change(self, mode):
         self.active_mode = mode
@@ -323,45 +363,34 @@ class Controller:
             self.cfg.data["last_mode"] = list(mode)
             self.cfg.save()
         self.temp.reset()
+        stored = self.mode_led_setting(mode[0]) if mode else None
+        if stored and stored[1] is not None:
+            self.set_brightness(stored[1])
         spec = self.temp_spec(mode)
         if spec:
             log.info("mode '%s' follows CPU temperature", name)
             self.update_temp_color(spec, force=True)
+        elif stored:
+            self.apply(stored[0], f"color stored in mode '{name}'")
         elif name and name in self.cfg.data["mode_colors"]:
-            self.apply(self.cfg.color_for_mode(name), f"mode '{name}'")
+            self.apply(self.cfg.color_for_mode(name), f"fallback color for mode '{name}' (config.json)")
         elif self.target is None:
             self.apply(self.cfg.color_for_mode(None), "default")
         else:
-            log.info("mode '%s' has no color; keeping current", name)
+            log.info("mode '%s' has no LED color; keeping current", name)
 
-    def on_ui_color(self, rgb):
-        replay = (time.monotonic() - START) < REPLAY_WINDOW_S or (
-            self.cfg.data.get("last_ui_color") == hex_color(rgb)
-        )
-        self.cfg.data["last_ui_color"] = hex_color(rgb)
+    def on_ui_color(self, rgb, brightness=None):
+        """A Lighting request: the UI, a Mode being activated, or the daemon restoring settings."""
+        changed = brightness is not None and self.set_brightness(brightness)
         mode = self.effective_mode()
-        name = mode[1] if mode else None
         spec = self.temp_spec(mode)
         if spec:
-            # temperature-driven mode: show the picked color only until the next temperature step
-            self.cfg.save()
-            if replay:
-                self.temp.reset()
-                self.update_temp_color(spec, force=True)
-            else:
-                self.apply(rgb, f"UI (temporary; mode '{name}' follows CPU temperature)")
+            # colors come from the temperature levels; only brightness is taken from the request
+            self.temp.reset()
+            self.update_temp_color(spec, force=True)
             return
-        if replay and name and name in self.cfg.data["mode_colors"]:
-            # daemon restoring an old setting: the active mode's color wins
-            self.cfg.save()
-            self.apply(self.cfg.color_for_mode(name), f"mode '{name}' (ignored replayed UI color)")
-            return
-        if name:
-            self.cfg.data["mode_colors"][name] = hex_color(rgb)
-        else:
-            self.cfg.data["default_color"] = hex_color(rgb)
-        self.cfg.save()
-        self.apply(rgb, f"UI, saved for mode '{name}'" if name else "UI, saved as default")
+        if changed or list(rgb) != getattr(self, "base", None) or self.target is None:
+            self.apply(rgb, "lighting request")
 
     def watch(self):
         last_verify = time.monotonic()
@@ -406,7 +435,7 @@ class Service(svc_grpc.DeviceServiceServicer):
             model="Corsair H100i (CoolIT) pump LED",
             driver_info=driver_info_pb2.DriverInfo(name=NAME, version=VERSION, locations=["1b1c:0c04"]),
         )
-        dev = device_pb2.Device(id=DEVICE_ID, name="H100i LED", uid_info="1b1c:0c04-led", info=info)
+        dev = device_pb2.Device(id=DEVICE_ID, name=DEVICE_NAME, uid_info="1b1c:0c04-led", info=info)
         return list_devices_pb2.ListDevicesResponse(devices=[dev])
 
     def InitializeDevice(self, request, context):
@@ -434,9 +463,10 @@ class Service(svc_grpc.DeviceServiceServicer):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "only mode 'static' with 1 color")
         c = s.colors[0]
         try:
+            bright = None
             if s.HasField("speed") and s.speed:
-                self.ctl.set_brightness(s.speed.strip().rstrip("%"))
-            self.ctl.on_ui_color(parse_color([c.r, c.g, c.b]))
+                bright = int(s.speed.strip().rstrip("%"))
+            self.ctl.on_ui_color(parse_color([c.r, c.g, c.b]), bright)
         except Exception as e:
             context.abort(grpc.StatusCode.UNAVAILABLE, str(e))
         return lighting_pb2.LightingResponse()

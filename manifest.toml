@@ -1,6 +1,6 @@
 id = "h100i_led"
 type = "device"
-version = "0.3.1"
+version = "0.4.0"
 description = "LED do bloco do Corsair H100i (CoolIT 1b1c:0c04): cor pela interface e por Mode."
 address = "/run/coolercontrol-plugin-h100i_led.sock"
 executable = "run.sh"
