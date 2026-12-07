@@ -27,6 +27,8 @@ sys.path.insert(0, os.path.join(HERE, "gen"))
 import grpc  # noqa: E402
 from coolercontrol.device_service.v1 import (  # noqa: E402
     device_service_pb2_grpc as svc_grpc,
+    enable_manual_fan_control_pb2,
+    fixed_duty_pb2,
     health_pb2,
     initialize_device_pb2,
     lighting_pb2,
@@ -41,10 +43,13 @@ from coolercontrol.models.v1 import (  # noqa: E402
     device_pb2,
     driver_info_pb2,
     lighting_modes_pb2,
+    speed_options_pb2,
+    status_pb2 as mstatus_pb2,
+    temp_info_pb2,
 )
 
 NAME = "h100i_led"
-VERSION = "0.4.0"
+VERSION = "1.0.0"
 DEVICE_ID = "h100i-led"
 CHANNEL_ID = "led"
 LIGHTING_MODE = "static"
@@ -63,6 +68,20 @@ BRIGHTNESS_STEPS = [10, 25, 50, 75, 100]
 REPORT_LEN = 64
 OP_WRITE_ONE, OP_READ_THREE, OP_WRITE_THREE = 0x06, 0x0B, 0x0A
 REG_LED_SELECT, REG_LED_MODE, REG_LED_CURRENT, REG_LED_CYCLE = 0x04, 0x06, 0x07, 0x0B
+OP_READ_ONE, OP_READ_TWO = 0x07, 0x09
+REG_FAN_SELECT, REG_FAN_MODE, REG_FAN_PWM, REG_FAN_RPM = 0x10, 0x12, 0x13, 0x16
+FAN_MODE_FIXED_DUTY, FAN_MODE_INTERNAL_CURVE = 0x02, 0x0E
+REG_TEMP_READ = 0x0E
+# Fan indices of the H100i (device id 0x3C): 0-3 fan headers, 4 the pump.
+# (liquidctl treats this cooler as an H110i GT: 2 fans and index 2 as "pump", which is wrong here.)
+FAN_CHANNELS = {
+    "fan1": (0, "Radiador 1"),
+    "fan2": (1, "Radiador 2"),
+    "fan3": (2, "Topo 1"),
+    "fan4": (3, "Topo 2"),
+}
+PUMP_CHANNEL, PUMP_INDEX = "pump", 4
+LIQUID_TEMP = "liquid"
 
 log = logging.getLogger(NAME)
 START = time.monotonic()
@@ -248,6 +267,51 @@ class Led:
         ])
         log.info("LED set to %s", hex_color(rgb))
 
+    def set_fan_duty(self, index, pct):
+        val = round(max(0, min(100, pct)) * 255 / 100)
+        self._with_retry([
+            (OP_WRITE_ONE, REG_FAN_SELECT, [index]),
+            (OP_WRITE_ONE, REG_FAN_MODE, [FAN_MODE_FIXED_DUTY]),
+            (OP_WRITE_ONE, REG_FAN_PWM, [val]),
+        ])
+
+    def set_fan_internal(self, index):
+        self._with_retry([
+            (OP_WRITE_ONE, REG_FAN_SELECT, [index]),
+            (OP_WRITE_ONE, REG_FAN_MODE, [FAN_MODE_INTERNAL_CURVE]),
+        ])
+
+    def read_status(self):
+        """(liquid °C, {index: rpm}) for all fan indices and the pump, in one report."""
+        idx = [i for i, _ in FAN_CHANNELS.values()] + [PUMP_INDEX]
+        cmds = [(OP_READ_TWO, REG_TEMP_READ, [])]
+        for i in idx:
+            cmds += [(OP_WRITE_ONE, REG_FAN_SELECT, [i]), (OP_READ_TWO, REG_FAN_RPM, [])]
+        r = self._with_retry(cmds)
+        temp = r[3] + r[2] / 255           # reply: [seq, op, lo, hi], then the fan segments
+        out, pos = {}, 4
+        for i in idx:
+            pos += 2
+            out[i] = r[pos + 2] | (r[pos + 3] << 8)
+            pos += 4
+        return temp, out
+
+    def read_fans(self, indices):
+        """{index: (mode, rpm)} for the given fan indices, in one report."""
+        cmds = []
+        for i in indices:
+            cmds += [(OP_WRITE_ONE, REG_FAN_SELECT, [i]),
+                     (OP_READ_ONE, REG_FAN_MODE, []),
+                     (OP_READ_TWO, REG_FAN_RPM, [])]
+        r = self._with_retry(cmds)
+        out, pos = {}, 0
+        for i in indices:
+            pos += 2                      # select: [seq, op]
+            mode = r[pos + 2]; pos += 3   # read one: [seq, op, value]
+            rpm = r[pos + 2] | (r[pos + 3] << 8); pos += 4  # read two: [seq, op, lo, hi]
+            out[i] = (mode, rpm)
+        return out
+
     def read_current(self):
         r = self._with_retry([(OP_READ_THREE, REG_LED_CURRENT, [])])
         # reply: [seq, opcode, 0x00, R, G, B, ...]
@@ -262,6 +326,44 @@ class Controller:
         self.active_mode = None  # (uid, name)
         self.target = None
         self.temp = TempColor()
+        self.duties = {}  # channel -> last duty % requested by CoolerControl
+        self.fan_lock = threading.Lock()
+        self.last_status = (None, {})
+
+    def set_fan(self, channel, duty):
+        idx = FAN_CHANNELS[channel][0]
+        duty = max(0, min(100, int(duty)))
+        with self.fan_lock:
+            if self.duties.get(channel) == duty:
+                return
+            self.led.set_fan_duty(idx, duty)
+            self.duties[channel] = duty
+        log.debug("%s -> %d%%", channel, duty)
+
+    def reset_fan(self, channel):
+        with self.fan_lock:
+            self.led.set_fan_internal(FAN_CHANNELS[channel][0])
+            self.duties.pop(channel, None)
+        log.info("%s back to the cooler's internal curve", channel)
+
+    def verify_fans(self):
+        with self.fan_lock:
+            if not self.duties:
+                return
+            idx = {FAN_CHANNELS[c][0]: c for c in self.duties}
+            modes = self.led.read_fans(list(idx))
+            for i, (mode, _) in modes.items():
+                if mode & 0x0E != FAN_MODE_FIXED_DUTY:
+                    ch = idx[i]
+                    log.info("%s left fixed-duty mode (0x%02x); re-applying %d%%", ch, mode, self.duties[ch])
+                    self.led.set_fan_duty(i, self.duties[ch])
+
+    def status(self):
+        try:
+            self.last_status = self.led.read_status()
+        except Exception as e:
+            log.warning("status read failed: %s", e)
+        return self.last_status
 
     def temp_spec(self, mode):
         name = mode[1] if mode else None
@@ -403,12 +505,14 @@ class Controller:
                     self.on_mode_change(mode)
                 elif self.temp_spec(mode):
                     self.update_temp_color(self.temp_spec(mode))
-                if self.target is not None and time.monotonic() - last_verify > VERIFY_EVERY_S:
+                if time.monotonic() - last_verify > VERIFY_EVERY_S:
                     last_verify = time.monotonic()
-                    cur = self.led.read_current()
-                    if cur != self.target:
-                        log.info("LED is %s, expected %s; re-applying", hex_color(cur), hex_color(self.target))
-                        self.led.set_static(self.target)
+                    self.verify_fans()
+                    if self.target is not None:
+                        cur = self.led.read_current()
+                        if cur != self.target:
+                            log.info("LED is %s, expected %s; re-applying", hex_color(cur), hex_color(self.target))
+                            self.led.set_static(self.target)
             except Exception as e:
                 log.error("watch loop: %s", e)
             time.sleep(MODE_POLL_S)
@@ -431,10 +535,18 @@ class Service(svc_grpc.DeviceServiceServicer):
                 speed_enabled=True, backward_enabled=False,
             )
         ])
+        channels = {CHANNEL_ID: channel_info_pb2.ChannelInfo(label="LED do bloco", lighting_modes=modes)}
+        for ch, (_, label) in FAN_CHANNELS.items():
+            channels[ch] = channel_info_pb2.ChannelInfo(
+                label=label, speed_options=speed_options_pb2.SpeedOptions(min_duty=0, max_duty=100, fixed_enabled=True))
+        channels[PUMP_CHANNEL] = channel_info_pb2.ChannelInfo(
+            label="Bomba", speed_options=speed_options_pb2.SpeedOptions(min_duty=0, max_duty=100, fixed_enabled=False))
         info = device_info_pb2.DeviceInfo(
-            channels={CHANNEL_ID: channel_info_pb2.ChannelInfo(label="LED do bloco", lighting_modes=modes)},
+            channels=channels,
+            temps={LIQUID_TEMP: temp_info_pb2.TempInfo(label="Líquido", number=1)},
+            temp_min=20.0, temp_max=60.0,
             lighting_speeds=[f"{b}%" for b in BRIGHTNESS_STEPS],
-            model="Corsair H100i (CoolIT) pump LED",
+            model="Corsair H100i (CoolIT, 4 fans + bomba)",
             driver_info=driver_info_pb2.DriverInfo(name=NAME, version=VERSION, locations=["1b1c:0c04"]),
         )
         dev = device_pb2.Device(id=DEVICE_ID, name=DEVICE_NAME, uid_info="1b1c:0c04-led", info=info)
@@ -447,12 +559,39 @@ class Service(svc_grpc.DeviceServiceServicer):
         return shutdown_pb2.ShutdownResponse()
 
     def Status(self, request, context):
-        return status_pb2.StatusResponse(status=[])
+        temp, rpms = self.ctl.status()
+        out = []
+        if temp is not None:
+            out.append(mstatus_pb2.Status(id=LIQUID_TEMP, temp=round(temp, 2)))
+        for ch, (idx, _) in FAN_CHANNELS.items():
+            if idx in rpms:
+                sp = mstatus_pb2.Status.FanSpeed(rpm=rpms[idx])
+                if ch in self.ctl.duties:
+                    sp.duty = float(self.ctl.duties[ch])
+                out.append(mstatus_pb2.Status(id=ch, speed=sp))
+        if PUMP_INDEX in rpms:
+            out.append(mstatus_pb2.Status(id=PUMP_CHANNEL, speed=mstatus_pb2.Status.FanSpeed(rpm=rpms[PUMP_INDEX])))
+        return status_pb2.StatusResponse(status=out)
+
+    def EnableManualFanControl(self, request, context):
+        return enable_manual_fan_control_pb2.EnableManualFanControlResponse()
+
+    def FixedDuty(self, request, context):
+        if request.device_id != DEVICE_ID or request.channel_id not in FAN_CHANNELS:
+            context.abort(grpc.StatusCode.NOT_FOUND, "unknown device/channel")
+        try:
+            self.ctl.set_fan(request.channel_id, request.duty)
+        except Exception as e:
+            context.abort(grpc.StatusCode.UNAVAILABLE, str(e))
+        return fixed_duty_pb2.FixedDutyResponse()
 
     def ResetChannel(self, request, context):
-        # "reset" = go back to the active mode's color
         try:
-            self.ctl.on_mode_change(self.ctl.effective_mode())
+            if request.channel_id in FAN_CHANNELS:
+                self.ctl.reset_fan(request.channel_id)
+            else:
+                # LED: go back to the active mode's color
+                self.ctl.on_mode_change(self.ctl.effective_mode())
         except Exception as e:
             context.abort(grpc.StatusCode.UNAVAILABLE, str(e))
         return reset_channel_pb2.ResetChannelResponse()
