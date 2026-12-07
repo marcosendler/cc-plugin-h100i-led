@@ -10,6 +10,7 @@ O `liquidctl` identifica qualquer cooler `1b1c:0c04` como H110i GT, com 2 fans e
   - **fan1 e fan2** (Radiador 1 e 2) e **fan3 e fan4** (Topo 1 e 2): controle por porcentagem fixa. O CoolerControl aplica as curvas (perfis Graph, Mix etc.) e envia a porcentagem ao plugin.
   - **Bomba**: rotação real (índice 4 do cooler), só leitura.
   - **Líquido**: temperatura, para usar como fonte nos perfis.
+  - **Curva gravada no cooler:** as fans declaram suporte a curva de hardware. Com a opção ativada no canal (o "AutoHWCurve" do CoolerControl), perfis que usam a temperatura do **líquido** são gravados no próprio H100i (5 pontos, com proteção de 60 °C = 100%) e continuam funcionando mesmo sem o CoolerControl. Perfis por CPU ou GPU continuam sendo calculados pelo CoolerControl.
 - Canal de iluminação **LED do bloco**, no modo **Cor fixa**.
 - **Brilho** de 10% a 100%. Aparece no seletor de "velocidade" da interface, porque é o único campo extra que a API de plugins oferece. O controlador não tem registrador de brilho, então o plugin escurece a cor antes de enviar.
 - **Cor e brilho por Mode:** a configuração do LED fica gravada nos Modes do CoolerControl e é aplicada quando o modo é ativado.

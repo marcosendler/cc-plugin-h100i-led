@@ -31,6 +31,7 @@ from coolercontrol.device_service.v1 import (  # noqa: E402
     fixed_duty_pb2,
     health_pb2,
     initialize_device_pb2,
+    speed_profile_pb2,
     lighting_pb2,
     list_devices_pb2,
     reset_channel_pb2,
@@ -42,6 +43,7 @@ from coolercontrol.models.v1 import (  # noqa: E402
     device_info_pb2,
     device_pb2,
     driver_info_pb2,
+    channel_extension_name_pb2,
     lighting_modes_pb2,
     speed_options_pb2,
     status_pb2 as mstatus_pb2,
@@ -49,7 +51,7 @@ from coolercontrol.models.v1 import (  # noqa: E402
 )
 
 NAME = "h100i_led"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEVICE_ID = "h100i-led"
 CHANNEL_ID = "led"
 LIGHTING_MODE = "static"
@@ -70,6 +72,9 @@ OP_WRITE_ONE, OP_READ_THREE, OP_WRITE_THREE = 0x06, 0x0B, 0x0A
 REG_LED_SELECT, REG_LED_MODE, REG_LED_CURRENT, REG_LED_CYCLE = 0x04, 0x06, 0x07, 0x0B
 OP_READ_ONE, OP_READ_TWO = 0x07, 0x09
 REG_FAN_SELECT, REG_FAN_MODE, REG_FAN_PWM, REG_FAN_RPM = 0x10, 0x12, 0x13, 0x16
+REG_FAN_MAX_RPM, REG_FAN_RPM_TABLE, REG_FAN_TEMP_TABLE = 0x17, 0x19, 0x1A
+HW_PROFILE_POINTS = 5        # the cooler stores exactly 5 (temp, rpm) points
+HW_CRITICAL_TEMP = 60        # failsafe point (60 °C, 100%) as in liquidctl
 FAN_MODE_FIXED_DUTY, FAN_MODE_INTERNAL_CURVE = 0x02, 0x0E
 REG_TEMP_READ = 0x0E
 # Fan indices of the H100i (device id 0x3C): 0-3 fan headers, 4 the pump.
@@ -155,6 +160,22 @@ def find_cpu_temp_file():
             if os.path.exists(p):
                 return p
     return None
+
+
+def hw_points(points):
+    """Fit a (temp, duty) profile into the cooler's 5-point table, with a 60 °C/100% failsafe."""
+    from liquidctl.util import normalize_profile
+
+    pts = [(int(round(t)), max(0, min(100, int(round(d))))) for t, d in points]
+    pts = [(t, d) for t, d in pts if t <= HW_CRITICAL_TEMP]
+    norm = normalize_profile(pts, HW_CRITICAL_TEMP)
+    if len(norm) > HW_PROFILE_POINTS:
+        # keep the first and last points and evenly spaced ones in between
+        step = (len(norm) - 1) / (HW_PROFILE_POINTS - 1)
+        norm = [norm[round(i * step)] for i in range(HW_PROFILE_POINTS)]
+    while len(norm) < HW_PROFILE_POINTS:
+        norm.append((HW_CRITICAL_TEMP, 100))
+    return [list(p) for p in norm]
 
 
 class TempColor:
@@ -275,6 +296,29 @@ class Led:
             (OP_WRITE_ONE, REG_FAN_PWM, [val]),
         ])
 
+    def set_fan_curve(self, index, points):
+        """Store a liquid-temperature curve in the cooler: points = 5 x (temp °C, duty %)."""
+        r = self._with_retry([(OP_WRITE_ONE, REG_FAN_SELECT, [index]),
+                              (OP_READ_TWO, REG_FAN_MAX_RPM, [])])
+        max_rpm = r[4] | (r[5] << 8)
+        if not max_rpm:
+            raise RuntimeError(f"fan index {index} reports max rpm 0")
+        temps, rpms = [0x0A], [0x0A]
+        for t, d in points:
+            temps += [0x00, int(t)]
+            rpm = int(round(d * max_rpm / 100))
+            rpms += [rpm & 0xFF, rpm >> 8]
+        self._with_retry([
+            (OP_WRITE_ONE, REG_FAN_SELECT, [index]),
+            (OP_WRITE_ONE, REG_FAN_MODE, [FAN_MODE_INTERNAL_CURVE]),
+            (OP_WRITE_THREE, REG_FAN_RPM_TABLE, rpms),
+        ])
+        self._with_retry([
+            (OP_WRITE_ONE, REG_FAN_SELECT, [index]),
+            (OP_WRITE_THREE, REG_FAN_TEMP_TABLE, temps),
+        ])
+        return max_rpm
+
     def set_fan_internal(self, index):
         self._with_retry([
             (OP_WRITE_ONE, REG_FAN_SELECT, [index]),
@@ -327,6 +371,7 @@ class Controller:
         self.target = None
         self.temp = TempColor()
         self.duties = {}  # channel -> last duty % requested by CoolerControl
+        self.curves = {}  # channel -> 5 (temp, duty) points stored in the cooler
         self.fan_lock = threading.Lock()
         self.last_status = (None, {})
 
@@ -338,25 +383,41 @@ class Controller:
                 return
             self.led.set_fan_duty(idx, duty)
             self.duties[channel] = duty
+            self.curves.pop(channel, None)
         log.debug("%s -> %d%%", channel, duty)
+
+    def set_fan_curve(self, channel, points):
+        pts = hw_points(points)
+        with self.fan_lock:
+            if self.curves.get(channel) == pts:
+                return
+            max_rpm = self.led.set_fan_curve(FAN_CHANNELS[channel][0], pts)
+            self.curves[channel] = pts
+            self.duties.pop(channel, None)
+        log.info("%s: curve stored in the cooler %s (max %d rpm)", channel, pts, max_rpm)
 
     def reset_fan(self, channel):
         with self.fan_lock:
             self.led.set_fan_internal(FAN_CHANNELS[channel][0])
             self.duties.pop(channel, None)
+            self.curves.pop(channel, None)
         log.info("%s back to the cooler's internal curve", channel)
 
     def verify_fans(self):
         with self.fan_lock:
-            if not self.duties:
+            managed = list(self.duties) + list(self.curves)
+            if not managed:
                 return
-            idx = {FAN_CHANNELS[c][0]: c for c in self.duties}
+            idx = {FAN_CHANNELS[c][0]: c for c in managed}
             modes = self.led.read_fans(list(idx))
             for i, (mode, _) in modes.items():
-                if mode & 0x0E != FAN_MODE_FIXED_DUTY:
-                    ch = idx[i]
+                ch = idx[i]
+                if ch in self.duties and mode & 0x0E != FAN_MODE_FIXED_DUTY:
                     log.info("%s left fixed-duty mode (0x%02x); re-applying %d%%", ch, mode, self.duties[ch])
                     self.led.set_fan_duty(i, self.duties[ch])
+                elif ch in self.curves and mode & 0x0E != FAN_MODE_INTERNAL_CURVE:
+                    log.info("%s left curve mode (0x%02x); re-storing curve", ch, mode)
+                    self.led.set_fan_curve(i, self.curves[ch])
 
     def status(self):
         try:
@@ -538,13 +599,16 @@ class Service(svc_grpc.DeviceServiceServicer):
         channels = {CHANNEL_ID: channel_info_pb2.ChannelInfo(label="LED do bloco", lighting_modes=modes)}
         for ch, (_, label) in FAN_CHANNELS.items():
             channels[ch] = channel_info_pb2.ChannelInfo(
-                label=label, speed_options=speed_options_pb2.SpeedOptions(min_duty=0, max_duty=100, fixed_enabled=True))
+                label=label, speed_options=speed_options_pb2.SpeedOptions(
+                    min_duty=0, max_duty=100, fixed_enabled=True,
+                    extension=channel_extension_name_pb2.CHANNEL_EXTENSION_NAME_AUTO_HW_CURVE))
         channels[PUMP_CHANNEL] = channel_info_pb2.ChannelInfo(
             label="Bomba", speed_options=speed_options_pb2.SpeedOptions(min_duty=0, max_duty=100, fixed_enabled=False))
         info = device_info_pb2.DeviceInfo(
             channels=channels,
             temps={LIQUID_TEMP: temp_info_pb2.TempInfo(label="Líquido", number=1)},
             temp_min=20.0, temp_max=60.0,
+            profile_min_length=2, profile_max_length=HW_PROFILE_POINTS,
             lighting_speeds=[f"{b}%" for b in BRIGHTNESS_STEPS],
             model="Corsair H100i (CoolIT, 4 fans + bomba)",
             driver_info=driver_info_pb2.DriverInfo(name=NAME, version=VERSION, locations=["1b1c:0c04"]),
@@ -584,6 +648,17 @@ class Service(svc_grpc.DeviceServiceServicer):
         except Exception as e:
             context.abort(grpc.StatusCode.UNAVAILABLE, str(e))
         return fixed_duty_pb2.FixedDutyResponse()
+
+    def SpeedProfile(self, request, context):
+        if request.device_id != DEVICE_ID or request.channel_id not in FAN_CHANNELS:
+            context.abort(grpc.StatusCode.NOT_FOUND, "unknown device/channel")
+        if request.HasField("temp_source_id") and request.temp_source_id not in ("", LIQUID_TEMP):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "only the liquid temperature can drive a hardware curve")
+        try:
+            self.ctl.set_fan_curve(request.channel_id, [(p.temp, p.duty) for p in request.speed_profile])
+        except Exception as e:
+            context.abort(grpc.StatusCode.UNAVAILABLE, str(e))
+        return speed_profile_pb2.SpeedProfileResponse()
 
     def ResetChannel(self, request, context):
         try:
